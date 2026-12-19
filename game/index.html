@@ -1,0 +1,657 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1, user-scalable=no">
+<title>Paper Sky Courier</title>
+<style>
+  html,body{margin:0;padding:0;height:100%;background:#17233f;overflow:hidden}
+  body{display:flex;align-items:center;justify-content:center}
+  canvas{width:min(100vw,177.78vh);height:min(56.25vw,100vh);display:block;
+    touch-action:none;cursor:pointer;background:#7fb2dd}
+</style>
+</head>
+<body>
+<canvas id="c" width="1280" height="720" aria-label="Paper Sky Courier, a paper plane flight game"></canvas>
+<script>
+"use strict";
+/* =====================================================================
+   PAPER SKY COURIER
+   One folded sheet of paper, the evening post, and a sky full of weather.
+
+   You are the last courier on the sunset route. Letters drift home in
+   loose arcs over the mountains, stars come out early for anyone brave
+   enough to reach for them, and the storm clouds object to all of it.
+   Collect the post, keep the paper dry, and see how far the wind takes
+   you before it takes you apart.
+
+   Everything here is drawn and sounded in code: no images, no fonts,
+   no libraries, no network. Open the file and fly.
+   ===================================================================== */
+
+const W = 960, H = 540;
+const cv = document.getElementById("c");
+const ctx = cv.getContext("2d");
+const TAU = Math.PI * 2;
+const clamp = (v,a,b)=> v<a?a : v>b?b : v;
+const lerp  = (a,b,t)=> a+(b-a)*t;
+/* A small deterministic hash, so the mountains, pines and village lights
+   are the same mountains every time you fly over them. */
+const hash = n => { const s = Math.sin(n*127.1+311.7)*43758.5453; return s-Math.floor(s); };
+
+/* ----------------------------- tuning ------------------------------
+   The whole difficulty curve lives here, in the open.
+   Speed starts at a lazy 215 px/s and gains 0.34 px/s per point, so it
+   is the post itself that makes the route dangerous: at 500 points you
+   are doing 385, and the wind tops out at 495 near 825 points.
+   Storms arrive every 1.35 s at first and every 0.62 s at full speed.
+   Collision is deliberately forgiving — the dangerous heart of a cloud
+   is 60% of what you see, and the plane is a 13 px circle inside a
+   46 px wingspan. Grazing a cloud should feel daring, not unfair.   */
+const TUNE = {
+  baseSpeed: 215, speedPerPoint: 0.34, maxSpeed: 495,
+  stormSlow: 1.35, stormFast: 0.62,
+  letterEvery: [1.5, 2.4],          // seconds between letter arcs
+  starEvery:   [4.5, 7.5],          // seconds between stars
+  planeR: 13, cloudHit: 0.60, pickupR: 30,
+  lives: 3, invulnerable: 1.4,      // seconds of grace after a soaking
+  accel: 1900, damping: 4.2, maxClimb: 430
+};
+const speedFor = score => Math.min(TUNE.maxSpeed, TUNE.baseSpeed + score*TUNE.speedPerPoint);
+
+/* ------------------------------ state ------------------------------ */
+let mode = "title";                 // title | play | pause | over
+let t = 0, shake = 0, flash = 0;
+let best = 0;
+try { best = +localStorage.getItem("paper-sky-courier-best") || 0; } catch(e){}
+
+const plane = { x:180, y:270, vx:0, vy:0, tilt:0 };
+let score, lives, letters, stars, distance, scroll, streak, streakT, grace;
+let clouds = [], post = [], sparks = [], words = [], trail = [];
+let stormT, letterT, starT, newBest;
+
+function reset(){
+  score = 0; lives = TUNE.lives; letters = 0; stars = 0;
+  distance = 0; scroll = 0; streak = 0; streakT = 0; grace = 0;
+  clouds = []; post = []; sparks = []; words = []; trail = [];
+  stormT = 1.1; letterT = 0.35; starT = 3.2; newBest = false; shake = 0; flash = 0;
+  plane.x = 180; plane.y = 270; plane.vx = 0; plane.vy = 0; plane.tilt = 0;
+}
+reset();
+
+/* ------------------------------ sound ------------------------------
+   Synthesized, and only after the first gesture, as browsers insist.
+   Pickups climb a pentatonic ladder with your streak, so a clean arc
+   of letters literally sounds like one. Thunder is filtered noise.  */
+let AC = null, muted = false;
+function audio(){
+  if (!AC){ try { AC = new (window.AudioContext||window.webkitAudioContext)(); } catch(e){} }
+  if (AC && AC.state === "suspended") AC.resume();
+  return AC;
+}
+function tone(f, dur, type, vol, slide){
+  if (muted || !audio()) return;
+  const o = AC.createOscillator(), g = AC.createGain(), n = AC.currentTime;
+  o.type = type || "sine"; o.frequency.setValueAtTime(f, n);
+  if (slide) o.frequency.exponentialRampToValueAtTime(slide, n+dur);
+  g.gain.setValueAtTime(vol || 0.12, n);
+  g.gain.exponentialRampToValueAtTime(0.0001, n+dur);
+  o.connect(g).connect(AC.destination); o.start(n); o.stop(n+dur+0.02);
+}
+function thunder(){
+  if (muted || !audio()) return;
+  const n = AC.currentTime, len = AC.sampleRate*0.7;
+  const buf = AC.createBuffer(1, len, AC.sampleRate), d = buf.getChannelData(0);
+  let last = 0;
+  for (let i=0;i<len;i++){ const w = Math.random()*2-1; last = (last+0.06*w)/1.06; d[i] = last*3.2*(1-i/len); }
+  const s = AC.createBufferSource(); s.buffer = buf;
+  const f = AC.createBiquadFilter(); f.type = "lowpass"; f.frequency.value = 320;
+  const g = AC.createGain(); g.gain.setValueAtTime(0.5, n);
+  g.gain.exponentialRampToValueAtTime(0.001, n+0.7);
+  s.connect(f).connect(g).connect(AC.destination); s.start(n);
+}
+const LADDER = [523.25, 587.33, 659.25, 783.99, 880, 1046.5, 1174.7, 1318.5];
+const chime  = n => { tone(LADDER[Math.min(n, LADDER.length-1)], 0.35, "sine", 0.11);
+                      tone(LADDER[Math.min(n, LADDER.length-1)]*2, 0.2, "sine", 0.035); };
+const starChime = () => [1046.5,1318.5,1568].forEach((f,i)=> setTimeout(()=>tone(f,0.4,"triangle",0.09), i*55));
+
+/* ----------------------------- spawning ----------------------------
+   Letters never arrive alone. They come in arcs of four or five, bent
+   like the flight path that collects them, because following a curve
+   through the sky is the pleasure of the game. Stars come alone and
+   awkwardly placed, which is what makes them worth 25.               */
+function spawnLetters(){
+  const n = 4 + (Math.random()<0.5 ? 1 : 0);
+  const cy = 110 + Math.random()*300, bend = (Math.random()*2-1)*95;
+  for (let i=0;i<n;i++){
+    const u = i/(n-1) - 0.5;
+    post.push({ kind:"letter", x: W+50+i*56, y: clamp(cy + bend*(u*u*4-0.4) + bend*0.35*u, 55, 465),
+                phase: Math.random()*TAU });
+  }
+}
+function spawnStar(){
+  post.push({ kind:"star", x: W+50, y: 70+Math.random()*380, phase: Math.random()*TAU });
+}
+function spawnStorm(){
+  /* Never wall the sky off: a new cloud keeps a flyable gap from the
+     last one still near the right edge. */
+  let y = 70 + Math.random()*400;
+  for (const c of clouds) if (c.x > W-160 && Math.abs(c.y-y) < 120)
+    y = clamp(c.y + (y<c.y ? -170 : 170), 60, 480);
+  clouds.push({ x: W+80, y, r: 36+Math.random()*20, seed: Math.random()*100,
+                drift: (Math.random()*2-1)*14, bolt: Math.random()*2 });
+}
+
+/* ------------------------------ update ----------------------------- */
+const keys = new Set();
+let pointer = null;                 // {x,y} while dragging
+
+function burst(x,y,col,n,sp){
+  for (let i=0;i<n;i++){ const a = Math.random()*TAU, v = (0.3+Math.random()*0.7)*(sp||150);
+    sparks.push({ x,y, vx:Math.cos(a)*v-60, vy:Math.sin(a)*v-30, life:0.55+Math.random()*0.4, age:0, col,
+                  r:1.5+Math.random()*2.4 }); }
+}
+function say(x,y,text,col){ words.push({ x,y,text,col:col||"#fff7e0", age:0 }); }
+
+function update(dt){
+  t += dt;
+  shake = Math.max(0, shake - dt*26);
+  flash = Math.max(0, flash - dt*3.2);
+  for (const s of sparks){ s.age+=dt; s.x+=s.vx*dt; s.y+=s.vy*dt; s.vy+=190*dt; }
+  sparks = sparks.filter(s=>s.age<s.life);
+  for (const w of words){ w.age+=dt; w.y-=42*dt; }
+  words = words.filter(w=>w.age<1.05);
+
+  if (mode === "title"){            // the courier waits, bobbing on the wind
+    scroll += 42*dt;
+    plane.y = 238 + Math.sin(t*1.5)*13;
+    plane.tilt = Math.sin(t*1.5+0.6)*0.10;
+    pushTrail(dt); return;
+  }
+  if (mode !== "play") return;
+
+  const sp = speedFor(score);
+  scroll += sp*dt; distance += sp*dt/46;         // metres, roughly, poetically
+  grace = Math.max(0, grace-dt);
+  if (streakT > 0){ streakT -= dt; if (streakT<=0) streak = 0; }
+
+  /* --- flying: keys push, a drag leads, air resists --- */
+  let ax = 0, ay = 0;
+  if (keys.has("left"))  ax -= 1;
+  if (keys.has("right")) ax += 1;
+  if (keys.has("up"))    ay -= 1;
+  if (keys.has("down"))  ay += 1;
+  if (pointer){
+    ax = clamp((pointer.x-plane.x)/70, -1.25, 1.25);
+    ay = clamp((pointer.y-plane.y)/70, -1.25, 1.25);
+  }
+  plane.vx += ax*TUNE.accel*dt;
+  plane.vy += ay*TUNE.accel*dt;
+  const damp = Math.exp(-TUNE.damping*dt);
+  plane.vx *= damp; plane.vy *= damp;
+  plane.vy = clamp(plane.vy, -TUNE.maxClimb, TUNE.maxClimb);
+  plane.x = clamp(plane.x + plane.vx*dt, 55, W*0.68);
+  plane.y = clamp(plane.y + plane.vy*dt, 38, H-46);
+  /* The nose follows the climb, a beat behind it, like paper does. */
+  plane.tilt = lerp(plane.tilt, clamp(plane.vy/620, -0.62, 0.62), 1-Math.exp(-9*dt));
+  pushTrail(dt);
+
+  /* --- weather and post, on their own clocks --- */
+  const heat = (sp-TUNE.baseSpeed)/(TUNE.maxSpeed-TUNE.baseSpeed);
+  stormT -= dt;
+  if (stormT<=0){ spawnStorm(); stormT = lerp(TUNE.stormSlow,TUNE.stormFast,heat)*(0.82+Math.random()*0.4); }
+  letterT -= dt;
+  if (letterT<=0){ spawnLetters(); letterT = TUNE.letterEvery[0]+Math.random()*(TUNE.letterEvery[1]-TUNE.letterEvery[0]); }
+  starT -= dt;
+  if (starT<=0){ spawnStar(); starT = TUNE.starEvery[0]+Math.random()*(TUNE.starEvery[1]-TUNE.starEvery[0]); }
+
+  for (const c of clouds){ c.x -= (sp+18)*dt; c.y += Math.sin(t*0.7+c.seed)*c.drift*dt; c.bolt -= dt;
+    if (c.bolt < -0.14) c.bolt = 1.2+Math.random()*2.6; }
+  clouds = clouds.filter(c=>c.x > -130);
+  for (const p of post) p.x -= sp*dt;
+  post = post.filter(p=>p.x > -60);
+
+  /* --- collecting --- */
+  for (const p of post){
+    const py = p.y + Math.sin(t*2.2+p.phase)*6;
+    if (Math.hypot(p.x-plane.x, py-plane.y) < TUNE.pickupR){
+      p.gone = true; streak++; streakT = 2.6;
+      if (p.kind === "letter"){
+        score += 10; letters++; chime(streak-1);
+        burst(p.x, py, "#ffe9b0", 12, 130); say(p.x, py-18, "+10");
+      } else {
+        score += 25; stars++; starChime();
+        burst(p.x, py, "#ffd34d", 26, 220); burst(p.x, py, "#fff3c4", 12, 120);
+        say(p.x, py-20, "+25", "#ffd34d");
+      }
+      if (streak>0 && streak%8===0) say(plane.x+10, plane.y-44, streak+" in a row!", "#bfe6ff");
+    }
+  }
+  post = post.filter(p=>!p.gone);
+
+  /* --- weather, met head-on --- */
+  if (grace<=0) for (const c of clouds){
+    if (Math.hypot(c.x-plane.x, c.y-plane.y) < c.r*TUNE.cloudHit + TUNE.planeR){
+      lives--; grace = TUNE.invulnerable; streak = 0; shake = 11; flash = 0.55;
+      thunder(); burst(plane.x, plane.y, "#cfe4ff", 30, 260);
+      plane.vy = plane.y < c.y ? -300 : 300; plane.vx = -220;   // spat out of the storm
+      c.x -= 60;
+      if (lives<=0) return gameOver();
+      say(plane.x+16, plane.y-40, lives===1 ? "one sheet left!" : "soaked!", "#ffb3a0");
+      break;
+    }
+  }
+}
+function pushTrail(dt){
+  trail.unshift({ x: plane.x-24, y: plane.y+4, age:0 });
+  for (const p of trail){ p.age += dt; p.x -= (mode==="play" ? speedFor(score)*0.92 : 46)*dt; }
+  trail = trail.filter(p=>p.age<0.85);
+}
+function gameOver(){
+  mode = "over"; newBest = score > best;
+  if (newBest){ best = score; try { localStorage.setItem("paper-sky-courier-best", best); } catch(e){} }
+  tone(392,0.5,"triangle",0.1,196); setTimeout(()=>tone(262,0.8,"triangle",0.09),180);
+}
+function start(){ reset(); mode = "play"; audio(); tone(659.25,0.25,"triangle",0.08,987.77); }
+
+/* ------------------------------- art -------------------------------
+   Blue hour leaning into sunset: deep blue overhead, peach at the
+   horizon, one low sun to fly toward, and three ridges of mountains
+   going purple, then indigo, then pine-dark. Ridges are sums of sines,
+   so they scroll forever without a seam.                              */
+function ridge(x, off, base, a1,f1, a2,f2, a3,f3){
+  const u = x+off;
+  return base + a1*Math.sin(u*f1) + a2*Math.sin(u*f2+1.7) + a3*Math.sin(u*f3+4.1);
+}
+function drawRidge(off, base, a1,f1, a2,f2, a3,f3, col, snow){
+  ctx.fillStyle = col; ctx.beginPath(); ctx.moveTo(-10,H);
+  const pts = [];
+  for (let x=-10;x<=W+10;x+=8){ const y = ridge(x,off,base,a1,f1,a2,f2,a3,f3); pts.push([x,y]); ctx.lineTo(x,y); }
+  ctx.lineTo(W+10,H); ctx.closePath(); ctx.fill();
+  if (snow){                        // last light catching the high snow
+    ctx.strokeStyle = "rgba(255,214,190,.75)"; ctx.lineWidth = 2.4; ctx.beginPath();
+    let pen = false;
+    for (const [x,y] of pts){
+      if (y < base-34){ pen ? ctx.lineTo(x,y+1) : ctx.moveTo(x,y+1); pen = true; } else pen = false;
+    }
+    ctx.stroke();
+  }
+  return pts;
+}
+function softCloud(x,y,s,col){
+  /* One path, one fill: translucent circles filled separately show
+     every seam where they overlap. */
+  ctx.fillStyle = col; ctx.beginPath();
+  for (const [dx,dy,r] of [[0,0,24],[26,4,18],[-27,5,17],[9,-8,18],[-10,-6,15],[46,8,11],[-48,9,10]]){
+    ctx.moveTo(x+(dx+r)*s, y+dy*s); ctx.arc(x+dx*s, y+dy*s, r*s, 0, TAU);
+  }
+  ctx.fill();
+}
+function sky(){
+  const g = ctx.createLinearGradient(0,0,0,H);
+  g.addColorStop(0,"#2e4a86"); g.addColorStop(0.34,"#5d86bd"); g.addColorStop(0.58,"#a8b8d4");
+  g.addColorStop(0.76,"#f2bd93"); g.addColorStop(0.90,"#f7a878"); g.addColorStop(1,"#e8876a");
+  ctx.fillStyle = g; ctx.fillRect(0,0,W,H);
+
+  for (let i=0;i<70;i++){           // early stars, only where the sky is still blue
+    const x = (hash(i*3+1)*1400 - scroll*0.012) % (W+40), y = hash(i*7+2)*190;
+    ctx.globalAlpha = (0.25+0.75*hash(i)) * (1-y/210) * (0.6+0.4*Math.sin(t*2+i));
+    ctx.fillStyle = "#eaf2ff"; ctx.fillRect(x<0?x+W+40:x, y, 1.8, 1.8);
+  }
+  ctx.globalAlpha = 1;
+
+  const sx = 742, sy = 356;         // the sun, low and worth flying toward
+  const halo = ctx.createRadialGradient(sx,sy,10,sx,sy,240);
+  halo.addColorStop(0,"rgba(255,226,170,.95)"); halo.addColorStop(0.25,"rgba(255,190,130,.45)");
+  halo.addColorStop(1,"rgba(255,170,120,0)");
+  ctx.fillStyle = halo; ctx.fillRect(sx-240,sy-240,480,480);
+  ctx.fillStyle = "#ffe3ae"; ctx.beginPath(); ctx.arc(sx,sy,46,0,TAU); ctx.fill();
+  ctx.fillStyle = "#fff0c8"; ctx.beginPath(); ctx.arc(sx,sy,38,0,TAU); ctx.fill();
+
+  for (let i=0;i<9;i++){            // far clouds, lit from underneath
+    const span = W+360;
+    let x = (i*197 + hash(i*11)*90 - scroll*0.10) % span; if (x<-180) x += span;
+    const y = 52 + hash(i*13+4)*180, s = 0.55+hash(i*5)*0.55;
+    softCloud(x, y+6*s, s, "rgba(247,178,150,.38)");
+    softCloud(x, y, s, "rgba(214,205,232,.50)");
+  }
+  drawRidge(scroll*0.16, 392, 58,0.0062, 30,0.0145, 10,0.045, "#6d6fa8", true);
+  for (let i=0;i<7;i++){            // nearer clouds, between the ridges
+    const span = W+400;
+    let x = (i*263 + hash(i*17+9)*120 - scroll*0.30) % span; if (x<-200) x += span;
+    const y = 100 + hash(i*19+3)*220, s = 0.7+hash(i*23)*0.7;
+    softCloud(x, y+7*s, s, "rgba(240,168,146,.34)");
+    softCloud(x, y, s, "rgba(226,218,240,.58)");
+  }
+  drawRidge(scroll*0.38, 448, 46,0.0085, 22,0.021, 7,0.06, "#3f4a7d", false);
+
+  /* The near hillside, with its pines and one lit village at a time. */
+  const off = scroll*0.72, base = 512;
+  const hillY = x => ridge(x, off, base, 26,0.010, 11,0.028, 4,0.09);
+  ctx.fillStyle = "#22355a"; ctx.beginPath(); ctx.moveTo(-10,H);
+  for (let x=-10;x<=W+10;x+=8) ctx.lineTo(x, hillY(x));
+  ctx.lineTo(W+10,H); ctx.closePath(); ctx.fill();
+  const first = Math.floor((off-40)/54);
+  for (let i=first;i<first+24;i++){
+    const x = i*54 + hash(i*29)*30 - off, y = hillY(x)+6, h = 22+hash(i*31)*22;
+    if (hash(i*37) < 0.16){         // a cottage, somebody home, post expected
+      ctx.fillStyle = "#182747"; ctx.fillRect(x-11,y-13,22,14);
+      ctx.beginPath(); ctx.moveTo(x-14,y-13); ctx.lineTo(x,y-23); ctx.lineTo(x+14,y-13); ctx.closePath(); ctx.fill();
+      ctx.fillStyle = "rgba(255,205,110,"+(0.75+0.25*Math.sin(t*3+i))+")";
+      ctx.fillRect(x-6,y-9,5,6); ctx.fillRect(x+3,y-9,5,6);
+    } else {
+      ctx.fillStyle = "#16233f";
+      for (let k=0;k<3;k++){ const w = (13-k*3.4)*(h/34), yy = y-k*h*0.30;
+        ctx.beginPath(); ctx.moveTo(x-w,yy); ctx.lineTo(x,yy-h*0.44); ctx.lineTo(x+w,yy); ctx.closePath(); ctx.fill(); }
+    }
+  }
+  for (let i=0;i<5;i++){            // swallows, going the other way, sensibly
+    const span = W+240;
+    let x = (i*331 - t*(26+i*6) - scroll*0.22) % span; if (x<-120) x += span;
+    const y = 90+hash(i*41)*150+Math.sin(t*1.3+i*2)*9, f = Math.sin(t*9+i*1.7)*5;
+    ctx.strokeStyle = "rgba(30,40,74,.8)"; ctx.lineWidth = 2; ctx.lineCap = "round";
+    ctx.beginPath(); ctx.moveTo(x-9,y+f); ctx.quadraticCurveTo(x-3,y-3,x,y);
+    ctx.quadraticCurveTo(x+3,y-3,x+9,y+f); ctx.stroke();
+  }
+}
+
+/* The plane itself: three folds of paper, a red courier's ribbon, and
+   a soft shadow of sunset on the lower wing. */
+function drawPlane(){
+  if (grace>0 && Math.floor(t*11)%2===0 && mode==="play") ctx.globalAlpha = 0.35;
+  ctx.save(); ctx.translate(plane.x, plane.y); ctx.rotate(plane.tilt); ctx.scale(1.32,1.32);
+
+  ctx.strokeStyle = "#d94f3d"; ctx.lineWidth = 3.2; ctx.lineCap = "round";   // the ribbon
+  ctx.beginPath(); ctx.moveTo(-16,3);
+  for (let i=1;i<=5;i++) ctx.lineTo(-16-i*8.5, 3 + Math.sin(t*11-i*1.15)*(2+i*1.7) - plane.vy*0.012*i);
+  ctx.stroke();
+  ctx.strokeStyle = "rgba(255,150,120,.8)"; ctx.lineWidth = 1.6; ctx.stroke();
+
+  ctx.fillStyle = "rgba(40,45,90,.20)";                                        // its shade
+  ctx.beginPath(); ctx.ellipse(2,17,30,5.5,0,0,TAU); ctx.fill();
+
+  const poly = (pts,col)=>{ ctx.fillStyle=col; ctx.beginPath();
+    pts.forEach(([x,y],i)=> i?ctx.lineTo(x,y):ctx.moveTo(x,y)); ctx.closePath(); ctx.fill(); };
+  poly([[30,0],[-22,-19],[-10,-2]], "#ffffff");        // upper wing, catching the light
+  poly([[30,0],[-10,-2],[-18,7]],  "#e8e2f2");        // the fold
+  poly([[30,0],[-18,7],[-24,17],[-6,8]], "#c9c0de");  // lower wing, in shadow
+  poly([[30,0],[-10,-2],[-4,3]],   "#f6f1ff");        // spine
+  poly([[30,0],[12,-4.5],[16,1.5]], "#ffd9b8");       // sunset on the nose
+  ctx.strokeStyle = "rgba(90,85,140,.55)"; ctx.lineWidth = 1.2;
+  ctx.beginPath(); ctx.moveTo(30,0); ctx.lineTo(-10,-2); ctx.lineTo(-18,7); ctx.stroke();
+  ctx.fillStyle = "#d94f3d"; ctx.beginPath(); ctx.arc(-13,2,3.4,0,TAU); ctx.fill();  // wax seal
+  ctx.restore(); ctx.globalAlpha = 1;
+}
+function drawTrail(){
+  for (const p of trail){
+    ctx.globalAlpha = Math.max(0, 0.5*(1-p.age/0.85));
+    ctx.fillStyle = "#ffffff";
+    ctx.beginPath(); ctx.arc(p.x, p.y+Math.sin(p.age*9)*3, 1+3.4*p.age, 0, TAU); ctx.fill();
+  }
+  ctx.globalAlpha = 1;
+}
+function drawLetter(x,y,phase){
+  const bob = Math.sin(t*2.2+phase)*6;
+  ctx.save(); ctx.translate(x, y+bob); ctx.rotate(Math.sin(t*1.8+phase)*0.16);
+  ctx.fillStyle = "rgba(255,224,160,.16)"; ctx.beginPath(); ctx.arc(0,0,21,0,TAU); ctx.fill();
+  ctx.fillStyle = "#fff8ea"; ctx.strokeStyle = "#c9a87c"; ctx.lineWidth = 1.4;
+  ctx.beginPath(); ctx.roundRect(-16,-11,32,22,3); ctx.fill(); ctx.stroke();
+  ctx.beginPath(); ctx.moveTo(-16,-10); ctx.lineTo(0,3); ctx.lineTo(16,-10); ctx.stroke();
+  ctx.beginPath(); ctx.moveTo(-16,11); ctx.lineTo(-4,1); ctx.moveTo(16,11); ctx.lineTo(4,1); ctx.stroke();
+  ctx.fillStyle = "#d94f3d"; ctx.beginPath(); ctx.arc(0,3,4.2,0,TAU); ctx.fill();
+  ctx.fillStyle = "#7fa6c9"; ctx.fillRect(8.5,-9,6,7);           // the stamp
+  ctx.restore();
+}
+function drawStar(x,y,phase){
+  const bob = Math.sin(t*2.2+phase)*6, pulse = 1+Math.sin(t*4.5+phase)*0.10;
+  ctx.save(); ctx.translate(x, y+bob); ctx.rotate(Math.sin(t*1.4+phase)*0.25); ctx.scale(pulse,pulse);
+  const g = ctx.createRadialGradient(0,0,2,0,0,34);
+  g.addColorStop(0,"rgba(255,220,120,.85)"); g.addColorStop(1,"rgba(255,200,80,0)");
+  ctx.fillStyle = g; ctx.fillRect(-34,-34,68,68);
+  ctx.fillStyle = "#ffd34d"; ctx.strokeStyle = "#d99a1f"; ctx.lineWidth = 1.6;
+  ctx.beginPath();
+  for (let i=0;i<10;i++){ const r = i%2?7.5:17, a = -Math.PI/2 + i*Math.PI/5;
+    i ? ctx.lineTo(Math.cos(a)*r, Math.sin(a)*r) : ctx.moveTo(Math.cos(a)*r, Math.sin(a)*r); }
+  ctx.closePath(); ctx.fill(); ctx.stroke();
+  ctx.fillStyle = "#fff3c4"; ctx.beginPath(); ctx.arc(-3,-3,4,0,TAU); ctx.fill();
+  ctx.restore();
+}
+function drawStorm(c){
+  ctx.save(); ctx.translate(c.x, c.y);
+  const s = c.r/44;
+  ctx.fillStyle = "rgba(50,58,96,.35)"; ctx.beginPath(); ctx.ellipse(4,c.r*0.62,c.r*1.15,9*s,0,0,TAU); ctx.fill();
+  /* Rain first, so the cloud sits on top of its own weather. */
+  ctx.strokeStyle = "rgba(180,205,245,.55)"; ctx.lineWidth = 1.6; ctx.lineCap = "round";
+  for (let i=0;i<13;i++){
+    const rx = (hash(c.seed+i*3)*2-1)*c.r*0.95;
+    const fall = ((t*340 + hash(c.seed+i*7)*90) % 78);
+    ctx.beginPath(); ctx.moveTo(rx, c.r*0.42+fall); ctx.lineTo(rx-5, c.r*0.42+fall+13); ctx.stroke();
+  }
+  const puffs = [[0,-6,34],[30,2,26],[-31,3,25],[12,-20,25],[-14,-18,22],[50,10,18],[-52,11,17],[0,10,28]];
+  ctx.fillStyle = "#46517a";
+  for (const [dx,dy,r] of puffs){ ctx.beginPath(); ctx.arc(dx*s,(dy+6)*s,r*s,0,TAU); ctx.fill(); }
+  ctx.fillStyle = "#5a6694";
+  for (const [dx,dy,r] of puffs){ ctx.beginPath(); ctx.arc(dx*s,dy*s,r*s*0.94,0,TAU); ctx.fill(); }
+  ctx.fillStyle = "rgba(168,164,205,.55)";                    // moonlit tops
+  for (const [dx,dy,r] of puffs.slice(0,5)){ ctx.beginPath(); ctx.arc(dx*s-4*s,(dy-r*0.42)*s,r*s*0.52,0,TAU); ctx.fill(); }
+  ctx.fillStyle = "#39436b";
+  for (const [dx,dy,r] of [[-18,12,15],[16,14,17],[40,8,11],[-42,9,10]]){
+    ctx.beginPath(); ctx.arc(dx*s,dy*s,r*s,0,TAU); ctx.fill(); }
+  if (c.bolt < 0){                                            // lightning, briefly
+    const lg = ctx.createRadialGradient(0,10*s,4,0,10*s,c.r*1.5);
+    lg.addColorStop(0,"rgba(255,240,170,.38)"); lg.addColorStop(1,"rgba(255,240,170,0)");
+    ctx.fillStyle = lg; ctx.fillRect(-c.r*1.5,10*s-c.r*1.5,c.r*3,c.r*3);
+    ctx.fillStyle = "#ffe97a"; ctx.strokeStyle = "#e8b91f"; ctx.lineWidth = 1.2;
+    ctx.beginPath();
+    const bx = (hash(c.seed+Math.floor(t*2))*2-1)*18*s;
+    ctx.moveTo(bx+7*s,16*s); ctx.lineTo(bx-6*s,48*s); ctx.lineTo(bx+3*s,48*s);
+    ctx.lineTo(bx-9*s,82*s); ctx.lineTo(bx+13*s,42*s); ctx.lineTo(bx+4*s,42*s);
+    ctx.lineTo(bx+15*s,16*s); ctx.closePath(); ctx.fill(); ctx.stroke();
+  }
+  ctx.restore();
+}
+
+/* -------------------------------- UI ------------------------------- */
+const SERIF = "Georgia,'Times New Roman',serif";
+function text(str,x,y,size,col,align,weight,font){
+  ctx.fillStyle = col; ctx.textAlign = align||"center"; ctx.textBaseline = "middle";
+  ctx.font = (weight||"")+" "+size+"px "+(font||SERIF);
+  ctx.fillText(str,x,y);
+}
+function panel(x,y,w,h,r){
+  ctx.fillStyle = "rgba(20,28,58,.82)"; ctx.strokeStyle = "rgba(255,225,180,.45)"; ctx.lineWidth = 1.4;
+  ctx.beginPath(); ctx.roundRect(x,y,w,h,r||16); ctx.fill(); ctx.stroke();
+}
+function heart(x,y,s,full){
+  ctx.save(); ctx.translate(x,y); ctx.scale(s,s);
+  ctx.fillStyle = full ? "#ff6b5e" : "rgba(200,205,230,.28)";
+  ctx.strokeStyle = full ? "#c23b2e" : "rgba(200,205,230,.4)"; ctx.lineWidth = 1.4;
+  ctx.beginPath(); ctx.moveTo(0,7);
+  ctx.bezierCurveTo(-13,-2,-9,-13,-4,-13); ctx.bezierCurveTo(-1,-13,0,-10,0,-8);
+  ctx.bezierCurveTo(0,-10,1,-13,4,-13); ctx.bezierCurveTo(9,-13,13,-2,0,7);
+  ctx.closePath(); ctx.fill(); ctx.stroke();
+  if (full){ ctx.fillStyle="rgba(255,255,255,.55)"; ctx.beginPath(); ctx.arc(-4.5,-7,2.4,0,TAU); ctx.fill(); }
+  ctx.restore();
+}
+function hud(){
+  panel(18,14,212,64,14);
+  text("SCORE", 40, 32, 12, "#b9c8ea", "left", "bold", "system-ui,sans-serif");
+  text(String(score), 40, 58, 30, "#fff6df", "left", "bold");
+  text("best "+Math.max(best,score), 214, 58, 14, "#b9c8ea", "right", "", "system-ui,sans-serif");
+
+  panel(W-196,14,178,64,14);
+  for (let i=0;i<TUNE.lives;i++) heart(W-162+i*36, 38, 1.15, i<lives);
+  text("✉ "+letters+"    ★ "+stars, W-107, 66, 15, "#ffe2ae", "center", "bold", "system-ui,sans-serif");
+
+  /* The wind, as a gauge: it is the real difficulty, so show it. */
+  const heat = (speedFor(score)-TUNE.baseSpeed)/(TUNE.maxSpeed-TUNE.baseSpeed);
+  panel(W/2-95,14,190,40,12);
+  text("WIND", W/2-78, 34, 11, "#b9c8ea", "left", "bold", "system-ui,sans-serif");
+  ctx.fillStyle = "rgba(255,255,255,.16)"; ctx.beginPath(); ctx.roundRect(W/2-34,28,112,11,6); ctx.fill();
+  ctx.fillStyle = heat<0.45 ? "#8fd0ff" : heat<0.8 ? "#ffd34d" : "#ff8a6b";
+  ctx.beginPath(); ctx.roundRect(W/2-34,28,Math.max(11,112*heat),11,6); ctx.fill();
+  if (streak>=3) text("streak ×"+streak, W/2, 72, 16, "#bfe6ff", "center", "bold", "system-ui,sans-serif");
+  text(Math.floor(distance)+" m", 24, H-20, 14, "rgba(230,238,255,.85)", "left", "", "system-ui,sans-serif");
+  text(muted ? "M sound off" : "P pause · M mute", W-24, H-20, 13, "rgba(230,238,255,.65)", "right", "", "system-ui,sans-serif");
+}
+function button(x,y,w,h,label){
+  const g = ctx.createLinearGradient(0,y,0,y+h);
+  g.addColorStop(0,"#ffcf8a"); g.addColorStop(1,"#f09a5c");
+  ctx.fillStyle = g; ctx.strokeStyle = "#fff0d0"; ctx.lineWidth = 1.6;
+  ctx.beginPath(); ctx.roundRect(x,y,w,h,h/2); ctx.fill(); ctx.stroke();
+  text(label, x+w/2, y+h/2+1, 21, "#4a2a18", "center", "bold");
+  return {x,y,w,h};
+}
+let liveButton = null;
+
+function drawTitle(){
+  /* A welcoming arc of post, already in the sky. */
+  for (let i=0;i<5;i++) drawLetter(590+i*60, 262-Math.sin(i*0.8)*42, i*1.3);
+  drawStar(872, 178, 2);
+  drawTrail(); drawPlane();
+
+  ctx.save(); ctx.shadowColor = "rgba(20,26,64,.55)"; ctx.shadowBlur = 18; ctx.shadowOffsetY = 3;
+  text("Paper Sky", W/2, 92, 66, "#fff6df", "center", "bold");
+  text("C O U R I E R", W/2, 148, 30, "#ffd9a8", "center", "bold");
+  ctx.restore();
+  text("the evening post, delivered by folded paper", W/2, 186, 17, "rgba(240,244,255,.92)", "center", "italic");
+
+  panel(W/2-298, 318, 596, 118, 18);
+  text("✉  letters  +10        ★  stars  +25        ⛈  storms  −1 sheet",
+       W/2, 348, 18, "#ffe2ae", "center", "bold", "system-ui,sans-serif");
+  text("Arrow keys or WASD to fly — or drag, and the plane follows your hand.",
+       W/2, 380, 15, "#e6ecfb", "center", "", "system-ui,sans-serif");
+  text("Three sheets of paper. The more post you carry, the harder the wind blows.",
+       W/2, 406, 15, "#b9c8ea", "center", "", "system-ui,sans-serif");
+  liveButton = button(W/2-105, 452, 210, 48, "Take flight  →");
+  if (best) text("best route  "+best, W/2, 522, 15, "rgba(255,230,190,.9)", "center", "", "system-ui,sans-serif");
+}
+function drawOver(){
+  ctx.fillStyle = "rgba(16,22,50,.42)"; ctx.fillRect(0,0,W,H);
+  panel(W/2-238, 86, 476, 356, 22);
+  text("The paper gave out", W/2, 138, 38, "#fff6df", "center", "bold");
+  text(newBest ? "✦  a new best route  ✦" : "the mountains keep the rest of the post",
+       W/2, 176, 16, newBest ? "#ffd34d" : "#b9c8ea", "center", "italic");
+  text(String(score), W/2, 238, 74, "#ffe2ae", "center", "bold");
+  text("POINTS", W/2, 282, 12, "#b9c8ea", "center", "bold", "system-ui,sans-serif");
+  const rows = [["✉  letters delivered", letters], ["★  stars reached", stars],
+                ["distance flown", Math.floor(distance)+" m"], ["best route", Math.max(best,score)]];
+  rows.forEach(([k,v],i)=>{
+    const y = 318+i*27;
+    text(k, W/2-150, y, 16, "#dbe4f8", "left", "", "system-ui,sans-serif");
+    text(String(v), W/2+150, y, 16, "#fff6df", "right", "bold", "system-ui,sans-serif");
+  });
+  liveButton = button(W/2-115, 458, 230, 48, "Fold another  ↻");
+}
+function drawPause(){
+  ctx.fillStyle = "rgba(16,22,50,.48)"; ctx.fillRect(0,0,W,H);
+  panel(W/2-180, 188, 360, 164, 20);
+  text("Holding on the wind", W/2, 238, 28, "#fff6df", "center", "bold");
+  text("P or Esc to fly on  ·  M to "+(muted?"unmute":"mute"), W/2, 282, 15, "#b9c8ea",
+       "center", "", "system-ui,sans-serif");
+  text("score "+score+"   ·   ✉ "+letters+"   ·   ★ "+stars, W/2, 314, 15, "#ffe2ae",
+       "center", "", "system-ui,sans-serif");
+}
+
+function render(){
+  ctx.setTransform(cv.width/W, 0, 0, cv.height/H, 0, 0);
+  liveButton = null;
+  if (shake>0) ctx.translate((Math.random()*2-1)*shake, (Math.random()*2-1)*shake*0.7);
+  sky();
+  if (mode === "title"){ drawTitle(); }
+  else {
+    for (const p of post) p.kind==="letter" ? drawLetter(p.x,p.y,p.phase) : drawStar(p.x,p.y,p.phase);
+    for (const c of clouds) drawStorm(c);
+    drawTrail();
+    if (mode !== "over") drawPlane();
+    if (mode === "play" || mode === "pause") hud();
+    if (mode === "pause") drawPause();
+    if (mode === "over") drawOver();
+  }
+  for (const s of sparks){
+    ctx.globalAlpha = Math.max(0, 1-s.age/s.life); ctx.fillStyle = s.col;
+    ctx.beginPath(); ctx.arc(s.x,s.y,s.r,0,TAU); ctx.fill();
+  }
+  ctx.globalAlpha = 1;
+  for (const w of words){
+    ctx.globalAlpha = Math.max(0, 1-w.age/1.05);
+    ctx.save(); ctx.shadowColor="rgba(20,26,64,.7)"; ctx.shadowBlur=6;
+    text(w.text, w.x, w.y, 19, w.col, "center", "bold", "system-ui,sans-serif");
+    ctx.restore();
+  }
+  ctx.globalAlpha = 1;
+  if (flash>0){ ctx.fillStyle = "rgba(220,232,255,"+(flash*0.55)+")"; ctx.fillRect(-20,-20,W+40,H+40); }
+}
+
+/* ------------------------------- input ----------------------------- */
+const KEYMAP = { ArrowUp:"up", ArrowDown:"down", ArrowLeft:"left", ArrowRight:"right",
+                 w:"up", s:"down", a:"left", d:"right", W:"up", S:"down", A:"left", D:"right" };
+addEventListener("keydown", e=>{
+  if (KEYMAP[e.key]){ keys.add(KEYMAP[e.key]); e.preventDefault(); }
+  else if (e.key === "Enter" || e.key === " "){
+    e.preventDefault();
+    if (mode==="title" || mode==="over") start();
+    else if (mode==="pause") mode = "play";
+  }
+  else if (e.key === "p" || e.key === "P" || e.key === "Escape"){
+    if (mode==="play") mode = "pause"; else if (mode==="pause") mode = "play";
+  }
+  else if (e.key === "m" || e.key === "M") muted = !muted;
+});
+addEventListener("keyup", e=>{ if (KEYMAP[e.key]) keys.delete(KEYMAP[e.key]); });
+addEventListener("blur", ()=>{ keys.clear(); pointer = null; if (mode==="play") mode = "pause"; });
+
+function toGame(e){
+  const r = cv.getBoundingClientRect();
+  return { x:(e.clientX-r.left)/r.width*W, y:(e.clientY-r.top)/r.height*H };
+}
+cv.addEventListener("pointerdown", e=>{
+  audio();
+  const p = toGame(e);
+  if (mode==="title" || mode==="over"){
+    if (!liveButton || (p.x>=liveButton.x-14 && p.x<=liveButton.x+liveButton.w+14 &&
+                        p.y>=liveButton.y-14 && p.y<=liveButton.y+liveButton.h+14)) start();
+    return;
+  }
+  if (mode==="pause"){ mode = "play"; return; }
+  pointer = p; cv.setPointerCapture(e.pointerId);
+});
+cv.addEventListener("pointermove", e=>{ if (pointer) pointer = toGame(e); });
+const release = ()=>{ pointer = null; };
+cv.addEventListener("pointerup", release);
+cv.addEventListener("pointercancel", release);
+
+/* ----------------------------- tableaus ----------------------------
+   #play and #over pose the real game mid-route, from the same state
+   the loop plays with — handy for a look before committing to weather.
+   #play is genuinely flying; take the controls whenever you like.    */
+function tableau(name){
+  reset(); scroll = 2600;
+  score = 340; letters = 26; stars = 3; lives = 2; distance = 1180; streak = 5; streakT = 2.6;
+  plane.x = 215; plane.y = 252; plane.tilt = -0.14;
+  for (let i=0;i<5;i++) post.push({ kind:"letter", x:430+i*58, y:300-Math.sin(i*0.75)*72, phase:i*1.2 });
+  post.push({ kind:"star", x:790, y:150, phase:1 });
+  post.push({ kind:"letter", x:330, y:150, phase:3 });
+  clouds.push({ x:660, y:392, r:50, seed:7, drift:6, bolt:-0.05 });
+  clouds.push({ x:884, y:300, r:40, seed:21, drift:-8, bolt:2 });
+  clouds.push({ x:520, y:96, r:36, seed:33, drift:4, bolt:3 });
+  for (let i=0;i<26;i++) trail.push({ x:plane.x-26-i*7, y:plane.y+6+Math.sin(i*0.5)*7, age:i*0.03 });
+  stormT = 2.4; letterT = 2.2; starT = 5;
+  if (name === "over"){ lives = 0; score = 485; letters = 38; stars = 4; distance = 1740;
+    mode = "over"; newBest = score > best; best = Math.max(best, score); }
+  else mode = "play";
+}
+if (location.hash === "#play") tableau("play");
+else if (location.hash === "#over") tableau("over");
+else { plane.x = 300; plane.y = 238; }
+
+let last = performance.now();
+function frame(now){
+  const dt = Math.min(0.05, (now-last)/1000); last = now;
+  update(dt); render();
+  requestAnimationFrame(frame);
+}
+requestAnimationFrame(frame);
+</script>
+</body>
+</html>
